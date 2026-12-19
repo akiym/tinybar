@@ -5,9 +5,32 @@ import Testing
 
 private let python = "/usr/bin/python3"
 
+/// macOS の /usr/bin/python3 は xcrun の shim で、初回は本体を探して結果を cache に書く。sandbox の中からは書けず、
+/// 起動のたびに探し直して数秒かかるので、cache の無い環境(CI の runner)でも通るよう、先に sandbox の外で一度起動しておく。
+/// 次に落ちたときに切り分けられるよう、かかった時間をログに残す
+private let pythonWarmUp: Void = {
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: python)
+    process.arguments = ["-I", "-c", ""]
+    process.standardInput = FileHandle.nullDevice
+    let started = Date()
+    do {
+        try process.run()
+        process.waitUntilExit()
+        let elapsed = String(format: "%.2f", Date().timeIntervalSince(started))
+        print("python warm-up: exit \(process.terminationStatus) after \(elapsed) s")
+    } catch {
+        print("python warm-up: failed to launch: \(error)")
+    }
+}()
+
 @Suite(.enabled(if: FileManager.default.isExecutableFile(atPath: python)))
 struct SafeEvaluatorTests {
     let evaluator = SafeEvaluator(pythonPath: python)
+
+    init() {
+        pythonWarmUp
+    }
 
     @Test func integerYieldsFourBases() async throws {
         let results = try await evaluator.evaluate("0x1234+0x5678")
