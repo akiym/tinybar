@@ -1,5 +1,11 @@
 import Foundation
 
+#if canImport(Darwin)
+import Darwin
+#else
+import Glibc
+#endif
+
 struct ChildProcessOutput: Sendable {
     var status: Int32
     var stdout: Data
@@ -12,6 +18,7 @@ struct ChildProcessOutput: Sendable {
 
 enum ChildProcess {
     /// 終了まで待って stdout / stderr を返す。Task のキャンセル・timeout・出力の超過で子を kill する。
+    /// 待つのは起動した子だけ。子が残した子孫がパイプを握っていても、その終了は待たない
     /// 起動できなければ Process.run のエラーを、キャンセルされていれば CancellationError を投げる
     /// environment は親の環境変数に足す分
     static func run(
@@ -65,6 +72,8 @@ private final class ProcessBox: @unchecked Sendable {
     let stderr = Pipe()
     private let lock = NSLock()
     private var reason: KillReason?
+    private var killRequested = false
+    private var exited = false
 
     /// 最初に kill した理由。キャンセルや自然終了なら nil
     var killReason: KillReason? {
@@ -84,9 +93,14 @@ private final class ProcessBox: @unchecked Sendable {
 
     func waitForExit() async throws {
         try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
-            process.terminationHandler = { _ in continuation.resume() }
+            process.terminationHandler = { _ in
+                self.lock.withLock { self.exited = true }
+                continuation.resume()
+            }
             do {
                 try process.run()
+                // 起動する前に kill を頼まれていたら、そのときは送る相手がいなかった
+                if lock.withLock({ killRequested }) { forceKill() }
             } catch {
                 process.terminationHandler = nil
                 continuation.resume(throwing: error)
@@ -100,6 +114,7 @@ private final class ProcessBox: @unchecked Sendable {
     }
 
     func forceKill() {
+        lock.withLock { killRequested = true }
         let pid = process.processIdentifier
         // pid 0 に送るとプロセスグループ全体が対象になるので必ず弾く
         guard process.isRunning, pid > 0 else { return }
@@ -113,24 +128,44 @@ private final class ProcessBox: @unchecked Sendable {
         try? stderr.fileHandleForWriting.close()
     }
 
-    /// EOF まで読む。limit を超えたら子を kill し、溜めずに EOF まで読み捨てる
+    /// EOF まで読む。limit を超えたら子を kill する。
+    /// 子が残した子孫が書き込み側を握っていると EOF は来ないので、kill した後と、子が終わってパイプが空になった後は待たない
     func read(_ handle: FileHandle, limit: Int) async -> Data {
         await withCheckedContinuation { continuation in
             DispatchQueue.global().async {
-                var data = Data()
-                var overflowed = false
-                while true {
-                    let chunk = handle.availableData
-                    if chunk.isEmpty { break }
-                    if overflowed { continue }
-                    data.append(chunk)
-                    if data.count > limit {
-                        overflowed = true
-                        data.removeAll()
-                        self.kill(because: .overflowed)
-                    }
-                }
-                continuation.resume(returning: data)
+                continuation.resume(returning: self.readBlocking(handle.fileDescriptor, limit: limit))
+            }
+        }
+    }
+
+    private func readBlocking(_ descriptor: Int32, limit: Int) -> Data {
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        while true {
+            let (killed, exited) = lock.withLock { (killRequested, self.exited) }
+            // kill した評価の出力は使わない
+            if killed { return Data() }
+            var poller = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&poller, 1, 50)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return data
+            }
+            if ready == 0 {
+                // 子が書いた分は終了の時点でパイプに入りきっているので、空なら読み残しは無い
+                if exited { return data }
+                continue
+            }
+            let count = Foundation.read(descriptor, &buffer, buffer.count)
+            if count == 0 { return data }
+            if count < 0 {
+                if errno == EINTR || errno == EAGAIN { continue }
+                return data
+            }
+            data.append(contentsOf: buffer[0..<count])
+            if data.count > limit {
+                kill(because: .overflowed)
+                return Data()
             }
         }
     }
