@@ -1,0 +1,11 @@
+.build/
+build/
+.swiftpm/
+*.xcodeproj
+.DS_Store
+# scripts/test-mac.sh の実行記録
+.mac-test/
+# superpowers の作業ファイル
+.superpowers/
+# 1Password の参照(vault と項目の名前)を書く手元のファイル
+gh-infra.env

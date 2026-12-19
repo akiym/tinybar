@@ -1,0 +1,96 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+# PR への force-push で古い run を止める(macOS runner の消費を抑える)。
+# main への push はキャンセルしない。
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # サンドボックスと同じ範囲(TinybarCore のみ)を Linux でも回す。
+  # AppKit 層は Package.swift の #if os(macOS) でここでは対象外。
+  swift-linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # macOS の Xcode 27 付属 Swift と minor を揃える(patch は Xcode の更新で動くので固定しない)
+    container: swift:6.4
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: swift test
+        timeout-minutes: 10
+
+  # swift format(見た目)と SwiftLint(書き方)の検査。ソースを読むだけなので AppKit 層も Linux で見られる。
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container: swift:6.4
+    env:
+      SWIFTLINT_VERSION: 0.65.1
+      SWIFTLINT_SHA256: caeed6f4a679c35539ffaf124f6c4ab4a8416917f7d8796279dc52b74026059d
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      - run: swift format lint --strict --parallel --recursive Package.swift Sources Tests
+      # SourceKit を使うルールは既定でほぼ無いので、依存ライブラリの要らない static 版を使う
+      - name: Install SwiftLint
+        if: ${{ !cancelled() }}
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl unzip
+          curl -fsSL -o /tmp/swiftlint.zip \
+            "https://github.com/realm/SwiftLint/releases/download/${SWIFTLINT_VERSION}/swiftlint_linux_amd64.zip"
+          echo "${SWIFTLINT_SHA256}  /tmp/swiftlint.zip" | sha256sum -c -
+          unzip -p /tmp/swiftlint.zip swiftlint-static > /usr/local/bin/swiftlint
+          chmod +x /usr/local/bin/swiftlint
+      # swift format の指摘があっても SwiftLint の結果は毎回見たい
+      - if: ${{ !cancelled() }}
+        run: swiftlint lint --strict
+
+  # AppKit 層(Sources/tinybar)はここが唯一の機械検証。
+  # platforms が macOS 27 なので macOS 27 SDK を持つ Xcode 27 が要る。
+  # macos-26 イメージは Xcode 26 までしか載らないため、public preview の
+  # xcode-27 ラベル(macOS 27 + Xcode 27)を使う。
+  swift-macos:
+    runs-on: xcode-27
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+      # Linux 側と minor がずれていないかをログで確かめられるようにする
+      - run: swift --version
+      - run: swift build
+      - run: scripts/ci-test-keychain.sh
+      # 止まったときにプロセス一覧とスタックを残す見張り付き。結果は .mac-test/ に入る。
+      # 見張りがスタックを残してから落とせるよう、TIMEOUT は step の上限より短くする
+      - run: scripts/test-mac.sh
+        timeout-minutes: 10
+        env:
+          TIMEOUT: "180"
+      - if: failure()
+        run: cat .mac-test/latest/report.txt
+      - if: failure()
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: mac-test
+          # .mac-test は隠しディレクトリで、v4.4 以降は既定で除かれて何も上がらない
+          include-hidden-files: true
+          path: |
+            .mac-test/
+            !.mac-test/latest
+      # README の導線(release ビルド + .app 組み立て + ad-hoc 署名)が macOS の
+      # bash で通ることの唯一の機械検証。tccutil は旧 .app が無いので走らない。
+      - run: scripts/bundle.sh
+      # 依存を足したのに scripts/sbom.py の表を直していない、をリリースの前に見つける
+      - run: python3 -I scripts/sbom.py build/tinybar.spdx.json

@@ -1,0 +1,27 @@
+included:
+  - Package.swift
+  - Sources
+  - Tests
+
+# 見た目は swift-format(.swift-format)に任せる。食い違うと両方を同時に満たせないので、重なるルールはこちらで切る
+disabled_rules:
+  - closure_parameter_position
+  - line_length
+  - opening_brace
+  - statement_position
+  - trailing_comma
+  - trailing_newline
+  - trailing_whitespace
+  - vertical_parameter_alignment
+  - vertical_whitespace
+  # Data を表示用の文字列にする箇所では、不正な UTF-8 を置換文字にして先へ進めたい(hexdump・子プロセスの出力など)
+  - optional_data_string_conversion
+
+identifier_name:
+  # ループ変数や座標(i, x, y)、fd、enum の up / ok など、短くて意味が通る名前を使っている
+  min_length: 1
+
+nesting:
+  # Decodable の型を、それを読む型の中に置いている
+  type_level: 2
+  ignore_coding_keys: true

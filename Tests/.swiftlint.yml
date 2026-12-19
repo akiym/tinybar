@@ -1,0 +1,5 @@
+# テストはケースを 1 つの suite に並べ、入力も関数の中に書き下すので、長さの上限は付けない
+disabled_rules:
+  - file_length
+  - function_body_length
+  - type_body_length
