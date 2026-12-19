@@ -159,7 +159,7 @@ tinybar が起動中なら止めてから実行する。
 
 ```sh
 scripts/install-release.sh          # 最新
-scripts/install-release.sh v0.1.0   # 版を指定
+scripts/install-release.sh v0.3.0   # 版を指定
 ```
 
 ### Secrets
